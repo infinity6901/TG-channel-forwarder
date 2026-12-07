@@ -69,6 +69,10 @@ Other flags: `--from-id`, `--to-id` (message id range), `--reset-progress` (igno
 
 Always do a `--dry-run` first on a new channel to tune the filters.
 
+## Controlling it while it runs
+
+Most settings and backfills can be driven at runtime from the queue poster's admin DM (`/fwd`, `/backfill`, `/fwd set …`), without touching the host. The forwarder watches a `control/` folder (override with `CONTROL_DIR`) for commands, answers through it, and keeps a `status.json` there. Changes are saved in `forwarder_settings.json` next to the state file, and take priority over `.env` until you `/fwd set <key> reset`. A backfill limited by dates (`--from-date` / `--to-date`, or `/backfill from=… to=…`) is a one-off window: it never moves the saved checkpoint. See the [tg-queue-poster README](https://github.com/infinity6901/tg-queue-poster#controlling-the-forwarder-from-the-dm) for the full command list.
+
 ## Running together with the queue poster
 
 [tg-queue-poster](https://github.com/infinity6901/tg-queue-poster) includes `run_both.py`, a launcher that runs this forwarder and the poster from one startup command, restores data from a GitHub gist after a disk wipe, and updates both with `/update`. See its README.

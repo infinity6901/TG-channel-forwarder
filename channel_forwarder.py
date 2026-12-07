@@ -52,11 +52,13 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import html
 import json
 import logging
 import os
 import re
 import sys
+import time
 from dataclasses import dataclass, field
 import urllib.parse
 from datetime import datetime, timedelta, timezone
@@ -337,6 +339,19 @@ class ProgressStore:
         os.replace(tmp, self.path)
 
 
+    def reset(self, source_ids: Optional[List[int]] = None) -> int:
+        """Forget the checkpoint of the given sources (all when None). Returns how many were cleared."""
+        keys = [str(i) for i in source_ids] if source_ids is not None else list(self.last_ids)
+        n = 0
+        for k in keys:
+            if self.last_ids.pop(k, None) is not None:
+                n += 1
+        tmp = self.path.with_suffix(self.path.suffix + ".tmp")
+        tmp.write_text(json.dumps(self.last_ids, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, self.path)
+        return n
+
+
 def build_client(api_id: int, api_hash: str, session_val: str) -> TelegramClient:
     if len(session_val) > 100 and " " not in session_val and not Path(session_val).exists():
         return TelegramClient(StringSession(session_val), api_id, api_hash)
@@ -356,6 +371,268 @@ async def list_channels(client: TelegramClient) -> None:
 
 def _is_forward_restricted(exc: Exception) -> bool:
     return isinstance(exc, ChatForwardsRestrictedError) or "FORWARDS_RESTRICTED" in str(exc).upper()
+
+
+# ---------------------------------------------------------------------------
+# Runtime settings and the control channel (driven from the queue poster's admin DM)
+# ---------------------------------------------------------------------------
+# The queue poster (queue_poster_bot.py, same folder) drops small JSON files into CONTROL_DIR:
+#   cmd-*.json   commands for this program   {"cmd": ..., "args": {...}, "chat_id": <admin chat>}
+# and this program writes back:
+#   out-*.json   messages for the admin      {"chat_id": ..., "text": "<html>"}
+#   status.json  a status snapshot, refreshed every few seconds
+
+RESTART_EXIT_CODE = 76                                      # run_both.py restarts only the forwarder on this code
+RESTART_REQUESTED = False
+CONTROL_POLL = 2.0
+STOP_STATES = ("restricted", "cancelled")
+
+BOOL_KEYS = ("media_only", "photos_only", "skip_forwards", "skip_links", "skip_buttons", "drop_author", "dry_run")
+INT_KEYS = {"max_caption_len": 0}
+FLOAT_KEYS = {"forward_delay": 0.5, "backfill_delay": 1.0}
+LIST_KEYS = ("skip_words", "allow_links", "sources")
+STR_KEYS = ("target",)
+RESTART_KEYS = ("sources", "target")                         # these only take effect after a restart
+SETTING_KEYS = BOOL_KEYS + tuple(INT_KEYS) + tuple(FLOAT_KEYS) + LIST_KEYS + STR_KEYS
+_FILTER_KEYS = ("media_only", "photos_only", "skip_forwards", "skip_links", "skip_buttons",
+                "max_caption_len", "skip_words", "allow_links")
+
+
+def control_dir(base_dir: Path) -> Path:
+    return Path(os.environ.get("CONTROL_DIR", "").strip() or (base_dir / "control"))
+
+
+def _write_json_atomic(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def post_reply(cdir: Path, chat_id: int, text: str) -> None:
+    if chat_id:
+        _write_json_atomic(cdir / f"out-{time.time_ns()}.json", {"chat_id": int(chat_id), "text": text})
+
+
+def read_commands(cdir: Path) -> List[Tuple[Path, Optional[dict]]]:
+    out: List[Tuple[Path, Optional[dict]]] = []
+    for p in sorted(cdir.glob("cmd-*.json")):
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            data = None
+        out.append((p, data if isinstance(data, dict) else None))
+    return out
+
+
+def env_defaults() -> Dict[str, Any]:
+    """Every runtime-changeable setting, as configured in the environment."""
+    delay = env_float("FORWARD_DELAY", 2.0, lo=0.5)
+    return {
+        "media_only": env_bool("MEDIA_ONLY", True),
+        "photos_only": env_bool("PHOTOS_ONLY", False),
+        "skip_forwards": env_bool("SKIP_FORWARDS", True),
+        "skip_links": env_bool("SKIP_LINKS", True),
+        "skip_buttons": env_bool("SKIP_BUTTONS", True),
+        "drop_author": env_bool("DROP_AUTHOR", False),
+        "dry_run": False,
+        "max_caption_len": env_int("MAX_CAPTION_LEN", 140, lo=0),
+        "forward_delay": delay,
+        "backfill_delay": env_float("BACKFILL_DELAY", max(delay, 3.5), lo=1.0),
+        "skip_words": [w.lower() for w in parse_list(os.environ.get("SKIP_WORDS", ""))],
+        "allow_links": [a.lower() for a in parse_list(os.environ.get("ALLOW_LINKS", ""))],
+        "sources": parse_list(os.environ.get("SOURCE_CHANNELS", "")),
+        "target": os.environ.get("TARGET_BOT", "").strip(),
+    }
+
+
+def _is_list_op(tok: str) -> bool:
+    """+x adds, -x removes. A bare negative number (a channel id like -1001234) is a value, not a removal."""
+    return len(tok) > 1 and (tok[0] == "+" or (tok[0] == "-" and not re.fullmatch(r"-\d+", tok)))
+
+
+def parse_setting(key: str, raw: str, current: Any = None) -> Any:
+    """Turn the text an admin typed into the setting's value. Raises ValueError with a readable reason."""
+    raw = (raw or "").strip()
+    if key in BOOL_KEYS:
+        low = raw.lower()
+        if low in ("1", "true", "yes", "on", "y"):
+            return True
+        if low in ("0", "false", "no", "off", "n"):
+            return False
+        raise ValueError("use on or off")
+    if key in INT_KEYS:
+        try:
+            n = int(raw)
+        except ValueError:
+            raise ValueError("use a whole number") from None
+        if n < INT_KEYS[key]:
+            raise ValueError(f"must be at least {INT_KEYS[key]}")
+        return n
+    if key in FLOAT_KEYS:
+        try:
+            x = float(raw)
+        except ValueError:
+            raise ValueError("use a number of seconds") from None
+        if x < FLOAT_KEYS[key]:
+            raise ValueError(f"must be at least {FLOAT_KEYS[key]:g} seconds")
+        return x
+    if key in STR_KEYS:
+        if not raw:
+            raise ValueError("give a value")
+        return raw
+    if key in LIST_KEYS:
+        lowercase = key != "sources"
+        items = [t for t in re.split(r"[,;\s]+", raw) if t]
+        if not items:
+            raise ValueError("give a value, or 'none' to clear")
+        if len(items) == 1 and items[0].lower() == "none":
+            return []
+        if all(_is_list_op(t) for t in items):
+            cur = list(current or [])
+            for t in items:
+                v = t[1:].lower() if lowercase else t[1:]
+                if t[0] == "+":
+                    if v.lower() not in [c.lower() for c in cur]:
+                        cur.append(v)
+                else:
+                    cur = [c for c in cur if c.lower() != v.lower()]
+            return cur
+        return [t.lower() if lowercase else t for t in items]
+    raise ValueError("unknown setting")
+
+
+def fmt_value(v: Any) -> str:
+    if isinstance(v, bool):
+        return "on" if v else "off"
+    if isinstance(v, list):
+        return ", ".join(str(x) for x in v) or "(none)"
+    return str(v) if v != "" else "(none)"
+
+
+def load_overrides(path: Path, defaults: Dict[str, Any]) -> Dict[str, Any]:
+    """Saved admin changes, kept only if the key is known and the type matches the default."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    out: Dict[str, Any] = {}
+    for k, v in (data.items() if isinstance(data, dict) else []):
+        if k in defaults and k != "dry_run" and isinstance(v, type(defaults[k])):
+            out[k] = v
+        elif k in FLOAT_KEYS and isinstance(v, int) and not isinstance(v, bool):
+            out[k] = float(v)
+    return out
+
+
+class Runtime:
+    """Settings an admin can change while the forwarder runs, plus live counters for the status view."""
+
+    def __init__(self, fcfg: FilterConfig, defaults: Dict[str, Any], overrides: Dict[str, Any],
+                 settings_path: Path, dry_run: bool = False) -> None:
+        self.fcfg = fcfg
+        self.defaults = defaults
+        self.overrides = dict(overrides)
+        self.settings_path = settings_path
+        self.values: Dict[str, Any] = {**defaults, **self.overrides}
+        if dry_run:
+            self.values["dry_run"] = True
+        self.paused = False
+        self.cancel = False
+        self.lock = asyncio.Lock()                          # one forward at a time, live or backfill
+        self.job: Optional[dict] = None
+        self.job_stats: Dict[str, int] = {}
+        self.live_forwarded = 0
+        self.live_skipped = 0
+        self.last_forward = 0.0
+        self.sync()
+
+    def v(self, key: str) -> Any:
+        return self.values[key]
+
+    def sync(self) -> None:
+        for k in _FILTER_KEYS:
+            setattr(self.fcfg, k, self.values[k])
+
+    def _save(self) -> None:
+        _write_json_atomic(self.settings_path, self.overrides)
+
+    def set(self, key: str, raw: str) -> Any:
+        if key not in SETTING_KEYS:
+            raise ValueError("unknown setting")
+        new = parse_setting(key, raw, self.values.get(key))
+        if key == "sources" and not new:
+            raise ValueError("at least one source is needed")
+        self.values[key] = new
+        if key != "dry_run":                                # dry-run lasts until restart, so it is never left on by accident
+            self.overrides[key] = new
+            self._save()
+        self.sync()
+        return new
+
+    def clear(self, key: str) -> Any:
+        if key not in SETTING_KEYS:
+            raise ValueError("unknown setting")
+        self.overrides.pop(key, None)
+        self.values[key] = self.defaults[key]
+        self._save()
+        self.sync()
+        return self.values[key]
+
+    def status(self, progress: "ProgressStore", source_titles: List[str], queued_jobs: int) -> dict:
+        return {
+            "ts": time.time(),
+            "pid": os.getpid(),
+            "paused": self.paused,
+            "settings": {k: self.values[k] for k in SETTING_KEYS},
+            "overridden": sorted(self.overrides),
+            "sources": source_titles,
+            "job": self.job,
+            "job_stats": self.job_stats,
+            "queued_jobs": queued_jobs,
+            "live_forwarded": self.live_forwarded,
+            "live_skipped": self.live_skipped,
+            "last_forward": self.last_forward,
+            "checkpoints": dict(progress.last_ids),
+        }
+
+
+def match_sources(resolved: List[Tuple[Any, int, str, str]], wanted: str) -> List[Tuple[Any, int, str, str]]:
+    """All sources when `wanted` is empty, otherwise those matching an @username, id or part of the title."""
+    w = (wanted or "").strip().lower()
+    if not w:
+        return list(resolved)
+    out = []
+    for item in resolved:
+        _ent, sid, title, uname = item
+        if w.lstrip("@") == uname.lower() or w in title.lower():
+            out.append(item)
+        elif re.fullmatch(r"-?\d+", w) and _bare_channel_id(int(w)) == _bare_channel_id(sid):
+            out.append(item)
+    return out
+
+
+def describe_job(job: dict) -> str:
+    spec = str(job.get("spec") or "")
+    bits = ["all history" if spec in ("", "all") else f"last {spec}"]
+    if job.get("from") or job.get("to"):
+        bits = [f"dates {job.get('from') or '…'} → {job.get('to') or '…'}"]
+    if job.get("from_id"):
+        bits.append(f"after id {job['from_id']}")
+    if job.get("to_id"):
+        bits.append(f"before id {job['to_id']}")
+    if job.get("source"):
+        bits.append(f"source {job['source']}")
+    if job.get("reset"):
+        bits.append("ignoring checkpoint")
+    if job.get("dry_run"):
+        bits.append("DRY-RUN")
+    return ", ".join(bits)
+
+
+async def wait_if_paused(rt: "Runtime") -> None:
+    while rt.paused and not rt.cancel:
+        await asyncio.sleep(1)
 
 
 async def forward_batch(
@@ -415,17 +692,26 @@ async def run_backfill(
     from_dt: Optional[datetime],
     to_dt: Optional[datetime],
     reset_progress: bool,
-    fcfg: FilterConfig,
-    drop_author: bool,
-    backfill_delay: float,
+    rt: Runtime,
     progress: ProgressStore,
     dry_run: bool = False,
-) -> None:
+) -> Dict[str, int]:
+    """Forward past posts. Returns {'sent', 'skipped', 'failed', 'cancelled'} totals.
+
+    A backfill limited by dates is a one-off window: it never moves the saved checkpoint, so testing a week of
+    history cannot make a later full backfill skip older posts.
+    """
     is_all = backfill_spec.strip().lower() == "all"
     limit_n = 0 if is_all else max(1, int(backfill_spec))
+    dated = from_dt is not None or to_dt is not None
+    dry_run = dry_run or bool(rt.v("dry_run"))
+    totals = {"sent": 0, "skipped": 0, "failed": 0, "cancelled": 0}
+    rt.job_stats = totals
 
     for ent, src_id, src_title, src_uname in sources:
-        saved_id = 0 if (reset_progress or dry_run or from_dt is not None) else progress.get(src_id)
+        if rt.cancel:
+            break
+        saved_id = 0 if (reset_progress or dry_run or dated) else progress.get(src_id)
         min_id = from_id if from_id > 0 else saved_id
         date_note = ""
         if from_dt or to_dt:
@@ -445,25 +731,35 @@ async def run_backfill(
 
         async def handle_batch(batch: List[Any]) -> str:
             nonlocal sent_batches, skipped_batches, failed_batches
-            keep, reason = evaluate_post(batch, fcfg, self_username=src_uname, self_id=src_id)
+            if rt.cancel:
+                return "cancelled"
+            keep, reason = evaluate_post(batch, rt.fcfg, self_username=src_uname, self_id=src_id)
             if not keep:
                 skipped_batches += 1
+                totals["skipped"] += 1
                 preview = " ".join(" ".join((getattr(m, "raw_text", None) or "") for m in batch).split())[:50]
                 log.info("[SKIP:%s] id=%s (%d msg)%s", reason, batch[-1].id, len(batch), f" '{preview}'" if preview else "")
-                if not dry_run and not failed_batches:
+                if not dry_run and not failed_batches and not dated:
                     progress.advance(src_id, max(m.id for m in batch))
                 return "ok"
-            status = await forward_batch(
-                client, target_entity, target_name, ent, src_id,
-                [m.id for m in batch], drop_author, progress, dry_run=dry_run,
-                track=not failed_batches,
-            )
+            await wait_if_paused(rt)
+            if rt.cancel:
+                return "cancelled"
+            async with rt.lock:
+                status = await forward_batch(
+                    client, target_entity, target_name, ent, src_id,
+                    [m.id for m in batch], rt.v("drop_author"), progress, dry_run=dry_run,
+                    track=not failed_batches and not dated,
+                )
+                if status == "ok" and not dry_run:
+                    rt.last_forward = time.time()
+                    await asyncio.sleep(rt.v("backfill_delay"))
             if status == "ok":
                 sent_batches += 1
-                if not dry_run:
-                    await asyncio.sleep(backfill_delay)
+                totals["sent"] += 1
             elif status == "failed":
                 failed_batches += 1
+                totals["failed"] += 1
                 log.warning("Backfill [%s]: id %s failed; the checkpoint stays before it so the next run retries it.", src_title, batch[-1].id)
             return status
 
@@ -496,16 +792,16 @@ async def run_backfill(
                     if cur_gid == gid:
                         cur_buf.append(msg)
                     else:
-                        if await flush_buf() == "restricted":
+                        if await flush_buf() in STOP_STATES:
                             break
                         cur_gid = gid
                         cur_buf = [msg]
                 else:
-                    if await flush_buf() == "restricted":
+                    if await flush_buf() in STOP_STATES:
                         break
                     cur_gid = None
                     cur_buf = [msg]
-                    if await flush_buf() == "restricted":
+                    if await flush_buf() in STOP_STATES:
                         break
             else:
                 await flush_buf()
@@ -526,13 +822,15 @@ async def run_backfill(
                 recent.append(msg)
             recent.reverse()
             for batch in group_messages_chronologically(recent):
-                if await handle_batch(batch) == "restricted":
+                if await handle_batch(batch) in STOP_STATES:
                     break
 
         log.info(
             "Backfill [%s] done: %s %d post/album(s), skipped %d, failed %d.",
             src_title, "would forward" if dry_run else "forwarded", sent_batches, skipped_batches, failed_batches,
         )
+    totals["cancelled"] = 1 if rt.cancel else 0
+    return totals
 
 
 async def run_forwarder(args: argparse.Namespace) -> None:
@@ -556,27 +854,22 @@ async def run_forwarder(args: argparse.Namespace) -> None:
         await client.disconnect()
         return
 
-    raw_sources = parse_list(os.environ.get("SOURCE_CHANNELS", ""))
-    raw_target = os.environ.get("TARGET_BOT", "").strip()
+    state_file = Path(os.environ.get("STATE_FILE", "").strip() or (base_dir / "forwarder_state.json"))
+    progress = ProgressStore(state_file)
+    defaults = env_defaults()
+    settings_path = state_file.with_name("forwarder_settings.json")
+    fcfg = FilterConfig()
+    rt = Runtime(fcfg, defaults, load_overrides(settings_path, defaults), settings_path, dry_run=args.dry_run)
+    if rt.overrides:
+        log.info("Admin-changed settings in effect: %s", ", ".join(sorted(rt.overrides)))
+    cdir = control_dir(base_dir)
+    cdir.mkdir(parents=True, exist_ok=True)
+
+    raw_sources = rt.v("sources")
+    raw_target = rt.v("target")
     if not raw_sources or not raw_target:
         await client.disconnect()
         sys.exit("Set SOURCE_CHANNELS and TARGET_BOT in .env (run --list-chats to find channel IDs).")
-
-    fcfg = FilterConfig(
-        media_only=env_bool("MEDIA_ONLY", True),
-        photos_only=env_bool("PHOTOS_ONLY", False),
-        skip_forwards=env_bool("SKIP_FORWARDS", True),
-        skip_links=env_bool("SKIP_LINKS", True),
-        skip_buttons=env_bool("SKIP_BUTTONS", True),
-        max_caption_len=env_int("MAX_CAPTION_LEN", 140, lo=0),
-        skip_words=[w.lower() for w in parse_list(os.environ.get("SKIP_WORDS", ""))],
-        allow_links=[a.lower() for a in parse_list(os.environ.get("ALLOW_LINKS", ""))],
-    )
-    drop_author = env_bool("DROP_AUTHOR", False)
-    delay_sec = env_float("FORWARD_DELAY", 2.0, lo=0.5)
-    backfill_delay = env_float("BACKFILL_DELAY", max(delay_sec, 3.5), lo=1.0)
-    state_file = Path(os.environ.get("STATE_FILE", "").strip() or (base_dir / "forwarder_state.json"))
-    progress = ProgressStore(state_file)
 
     sources = [parse_chat_ref(s) for s in raw_sources]
     target_ref = parse_chat_ref(raw_target)
@@ -617,7 +910,7 @@ async def run_forwarder(args: argparse.Namespace) -> None:
         await run_backfill(
             client, resolved_sources, target_entity, target_name,
             bf_spec, args.from_id, args.to_id, from_dt, to_dt, args.reset_progress,
-            fcfg, drop_author, backfill_delay, progress, dry_run=args.dry_run,
+            rt, progress, dry_run=args.dry_run,
         )
         if args.backfill_only:
             await client.disconnect()
@@ -626,25 +919,32 @@ async def run_forwarder(args: argparse.Namespace) -> None:
     source_ents = [ent for ent, _, _, _ in resolved_sources]
     ent_by_bare = {_bare_channel_id(sid): ent for ent, sid, _, _ in resolved_sources}
     log.info(
-        "Listening live -> %s | skip_forwards=%s skip_links=%s skip_buttons=%s max_cap=%d%s",
+        "Listening live -> %s | skip_forwards=%s skip_links=%s skip_buttons=%s max_cap=%d%s | control dir: %s",
         target_name, fcfg.skip_forwards, fcfg.skip_links, fcfg.skip_buttons, fcfg.max_caption_len,
-        " (DRY-RUN)" if args.dry_run else "",
+        " (DRY-RUN)" if rt.v("dry_run") else "", cdir,
     )
 
     fwd_queue: asyncio.Queue[Tuple[int, List[int]]] = asyncio.Queue()
+    jobs_q: asyncio.Queue[dict] = asyncio.Queue()
 
     async def worker() -> None:
         while True:
             bare_id, msg_ids = await fwd_queue.get()
             try:
-                status = await forward_batch(
-                    client, target_entity, target_name, ent_by_bare[bare_id], bare_id,
-                    msg_ids, drop_author, progress, dry_run=args.dry_run,
-                )
-                if status == "failed":
-                    log.error("Live forward of %s from %s failed after retries; it was not forwarded.", msg_ids, bare_id)
-                if not args.dry_run:
-                    await asyncio.sleep(delay_sec)
+                await wait_if_paused(rt)
+                async with rt.lock:
+                    dry = bool(rt.v("dry_run"))
+                    status = await forward_batch(
+                        client, target_entity, target_name, ent_by_bare[bare_id], bare_id,
+                        msg_ids, rt.v("drop_author"), progress, dry_run=dry,
+                    )
+                    if status == "failed":
+                        log.error("Live forward of %s from %s failed after retries; it was not forwarded.", msg_ids, bare_id)
+                    elif status == "ok" and not dry:
+                        rt.live_forwarded += 1
+                        rt.last_forward = time.time()
+                    if not dry:
+                        await asyncio.sleep(rt.v("forward_delay"))
             except asyncio.CancelledError:
                 raise
             except Exception as exc:                                   # one bad post must not stop the worker
@@ -660,6 +960,7 @@ async def run_forwarder(args: argparse.Namespace) -> None:
         msgs = list(event.messages)
         keep, reason = evaluate_post(msgs, fcfg, self_username=_uname_for(event.chat_id), self_id=event.chat_id)
         if not keep:
+            rt.live_skipped += 1
             log.info("[SKIP:%s] album id=%s (%d msg)", reason, msgs[-1].id, len(msgs))
             return
         await fwd_queue.put((_bare_channel_id(event.chat_id), [m.id for m in msgs]))
@@ -671,15 +972,145 @@ async def run_forwarder(args: argparse.Namespace) -> None:
             return
         keep, reason = evaluate_post([msg], fcfg, self_username=_uname_for(event.chat_id), self_id=event.chat_id)
         if not keep:
+            rt.live_skipped += 1
             log.info("[SKIP:%s] post id=%s", reason, msg.id)
             return
         await fwd_queue.put((_bare_channel_id(event.chat_id), [msg.id]))
 
-    worker_task = asyncio.create_task(worker())
+    async def job_runner() -> None:
+        """Runs backfill jobs the admin queued, one at a time, alongside live forwarding."""
+        while True:
+            job = await jobs_q.get()
+            chat = int(job.get("chat_id") or 0)
+            rt.cancel = False
+            try:
+                chosen = match_sources(resolved_sources, str(job.get("source") or ""))
+                if not chosen:
+                    post_reply(cdir, chat, f"⚠️ No source matches <code>{html.escape(str(job.get('source')))}</code>.")
+                    continue
+                spec = str(job.get("spec") or "") or "all"
+                jf = parse_date_bound(str(job.get("from") or ""), end_of_day=False)
+                jt = parse_date_bound(str(job.get("to") or ""), end_of_day=True)
+                dry = bool(job.get("dry_run"))
+                rt.job = {"text": describe_job(job), "started": time.time()}
+                post_reply(cdir, chat, f"▶️ Backfill started: {html.escape(describe_job(job))}")
+                totals = await run_backfill(
+                    client, chosen, target_entity, target_name, spec,
+                    int(job.get("from_id") or 0), int(job.get("to_id") or 0), jf, jt,
+                    bool(job.get("reset")), rt, progress, dry_run=dry,
+                )
+                verb = "would forward" if (dry or rt.v("dry_run")) else "forwarded"
+                head = "⏹ Backfill cancelled" if totals["cancelled"] else "✅ Backfill finished"
+                post_reply(cdir, chat, f"{head}: {verb} <b>{totals['sent']}</b>, skipped {totals['skipped']}, failed {totals['failed']}.")
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.error("Backfill job failed: %s", exc)
+                post_reply(cdir, chat, f"⚠️ Backfill failed: {html.escape(str(exc)[:300])}")
+            finally:
+                rt.job = None
+                rt.job_stats = {}
+                rt.cancel = False
+
+    async def request_restart() -> None:
+        global RESTART_REQUESTED
+        RESTART_REQUESTED = True
+        await client.disconnect()
+
+    async def handle_command(data: dict) -> None:
+        cmd = str(data.get("cmd") or "")
+        chat = int(data.get("chat_id") or 0)
+        a = data.get("args") or {}
+
+        def reply(text: str) -> None:
+            post_reply(cdir, chat, text)
+
+        if cmd == "set":
+            key = str(a.get("key") or "").lower().replace("-", "_")
+            val = str(a.get("value") or "")
+            if key not in SETTING_KEYS:
+                reply("⚠️ Unknown setting. Known: <code>" + ", ".join(SETTING_KEYS) + "</code>")
+                return
+            try:
+                new = rt.clear(key) if val.lower() in ("reset", "default") else rt.set(key, val)
+            except ValueError as exc:
+                reply(f"⚠️ <code>{key}</code>: {html.escape(str(exc))}")
+                return
+            reply(f"✅ <code>{key}</code> = <code>{html.escape(fmt_value(new))}</code>")
+            if key in RESTART_KEYS:
+                reply("♻️ Restarting the forwarder to apply this…")
+                await request_restart()
+        elif cmd == "backfill":
+            spec = str(a.get("spec") or "")
+            try:
+                if spec and spec.lower() != "all" and not (spec.isdigit() and int(spec) > 0):
+                    raise ValueError("the amount must be a positive number or 'all'")
+                if not spec and not (a.get("from") or a.get("to")):
+                    raise ValueError("give an amount (e.g. 50 or all) or a from/to date")
+                jf = parse_date_bound(str(a.get("from") or ""), end_of_day=False)
+                jt = parse_date_bound(str(a.get("to") or ""), end_of_day=True)
+                if jf and jt and jf > jt:
+                    raise ValueError("'from' must not be later than 'to'")
+                if a.get("source") and not match_sources(resolved_sources, str(a["source"])):
+                    raise ValueError(f"no source matches '{a['source']}'")
+            except ValueError as exc:
+                reply(f"⚠️ {html.escape(str(exc))}")
+                return
+            await jobs_q.put({**a, "chat_id": chat})
+            ahead = jobs_q.qsize() - 1 + (1 if rt.job else 0)
+            if ahead:
+                reply(f"🗂 Queued: {html.escape(describe_job(a))} ({ahead} job(s) ahead).")
+        elif cmd == "pause":
+            rt.paused = True
+            reply("⏸ Forwarding <b>paused</b> (live posts wait and are forwarded after /fwd resume).")
+        elif cmd == "resume":
+            rt.paused = False
+            reply("▶️ Forwarding <b>resumed</b>.")
+        elif cmd == "cancel":
+            dropped = 0
+            while not jobs_q.empty():
+                jobs_q.get_nowait()
+                dropped += 1
+            if rt.job:
+                rt.cancel = True
+            reply("⏹ Cancelling the running backfill" + (f" and dropping {dropped} queued job(s)" if dropped else "") + "." if (rt.job or dropped) else "No backfill is running.")
+        elif cmd == "reset":
+            chosen = match_sources(resolved_sources, str(a.get("source") or ""))
+            if not chosen:
+                reply("⚠️ No source matches.")
+                return
+            n = progress.reset([_bare_channel_id(sid) for _e, sid, _t, _u in chosen])
+            reply(f"🔄 Cleared the saved checkpoint for {n} of {len(chosen)} source(s).")
+        elif cmd == "restart":
+            reply("♻️ Restarting the forwarder…")
+            await request_restart()
+        else:
+            reply(f"⚠️ Unknown forwarder command '{html.escape(cmd)}'.")
+
+    async def control_loop() -> None:
+        last_status = 0.0
+        titles = [t for _e, _i, t, _u in resolved_sources]
+        while True:
+            try:
+                for path, data in read_commands(cdir):
+                    path.unlink(missing_ok=True)
+                    if data is not None:
+                        await handle_command(data)
+                if time.time() - last_status >= 5:
+                    _write_json_atomic(cdir / "status.json", rt.status(progress, titles, jobs_q.qsize()))
+                    last_status = time.time()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.error("Control error: %s", exc)
+            await asyncio.sleep(CONTROL_POLL)
+
+    tasks = [asyncio.create_task(worker()), asyncio.create_task(job_runner()), asyncio.create_task(control_loop())]
     try:
         await client.run_until_disconnected()
     finally:
-        worker_task.cancel()
+        for t in tasks:
+            t.cancel()
 
 
 def main() -> None:
@@ -698,6 +1129,12 @@ def main() -> None:
         asyncio.run(run_forwarder(args))
     except KeyboardInterrupt:
         log.info("Stopped.")
+        return
+    if RESTART_REQUESTED:
+        if os.environ.get("RUN_BOTH"):
+            sys.exit(RESTART_EXIT_CODE)                                # run_both.py restarts just the forwarder
+        log.info("Restarting...")
+        os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve())] + sys.argv[1:])
 
 
 if __name__ == "__main__":
