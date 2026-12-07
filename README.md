@@ -1,10 +1,81 @@
 # TG-channel-forwarder
 
-Two stdlib/Telethon tools for reposting channel content cleanly.
+A small Telethon userbot that watches Telegram channels your account has joined and forwards their posts to a bot or chat. It keeps multi-photo albums together and drops ads and promos, so what reaches the target is clean media. Pair it with [tg-queue-poster](https://github.com/infinity6901/tg-queue-poster) to repost that media on a schedule.
 
-- `channel_forwarder.py` — Telethon userbot that backfills and live-forwards photo posts from source channels to a bot or chat, filtering promos (links, buttons, forwards, long captions, skip words). Resumable per-channel progress.
-- `queue_poster_bot.py` — stdlib-only bot: feed it media (DM or forward), it queues it in SQLite and reposts on a schedule without a forward header. Requires `ADMIN_USER_ID`. Commands: `/post`, `/pause`, `/resume`, `/set`, `/retry`, `/clear`.
+## Features
 
-Configuration is via environment variables / `.env`; see the docstring at the top of each script.
+- **Live forwarding** of new posts from one or more source channels (`@name` or numeric id).
+- **Backfill** of past posts: the last N, the full history, an id range or a date range.
+- **Albums stay albums**: grouped posts are forwarded together, in order.
+- **Promo filtering**: skips posts forwarded from other channels, external links and hidden text links, other `@mentions`, inline URL buttons, long promo captions and posts containing skip words. Links to the source channel itself are always allowed, and `ALLOW_LINKS` whitelists extra domains or handles.
+- **Resumable**: progress is saved per channel in a state file, so an interrupted backfill continues where it stopped. A failed forward does not advance the checkpoint, so that post is retried on the next run.
+- **Flood-safe**: FloodWait waits are honoured, forwards are retried, and channels that forbid forwarding are detected.
+- **Dry run**: preview every KEEP/SKIP decision without forwarding anything.
 
-Tests: `python3 -m unittest discover -s tests` (the forwarder tests need `pip install telethon`).
+## Setup
+
+1. Python 3.9+ and Telethon: `pip install telethon`
+2. Get `API_ID` and `API_HASH` from <https://my.telegram.org/apps>.
+3. Copy `.env.example` to `.env` and fill it in.
+4. First run asks for your phone number and login code, then saves the session. To run on a host without a terminal, put a Telethon `StringSession` in `TG_SESSION` instead.
+
+Treat the session like a password: anyone holding it can act as your account. `.env` and `*.session` are in `.gitignore`.
+
+## Configuration
+
+Required:
+
+| Variable | Meaning |
+|---|---|
+| `TG_API_ID`, `TG_API_HASH` | Telegram API credentials |
+| `SOURCE_CHANNELS` | Comma-separated channels, e.g. `@channel1, -1001234567890` |
+| `TARGET_BOT` | Where posts are forwarded, e.g. `@YourBotUsername` |
+
+Forwarding:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `TG_SESSION` | `forwarder_session` | Session file name, or a pasted StringSession |
+| `MEDIA_ONLY` | `1` | Only forward posts that have media |
+| `PHOTOS_ONLY` | `0` | Only photos and image documents |
+| `DROP_AUTHOR` | `0` | Forward without the "Forwarded from" header |
+| `FORWARD_DELAY` | `2.0` | Seconds between live forwards |
+| `BACKFILL_DELAY` | `3.5` | Seconds between backfill forwards (be gentle on big histories) |
+| `STATE_FILE` | `forwarder_state.json` | Checkpoint file |
+
+Filtering:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `SKIP_FORWARDS` | `1` | Skip posts forwarded from other channels |
+| `SKIP_LINKS` | `1` | Skip external URLs, hidden links and other `@mentions` |
+| `SKIP_BUTTONS` | `1` | Skip posts with external inline URL buttons |
+| `MAX_CAPTION_LEN` | `140` | Skip captions longer than this (`0` = off) |
+| `ALLOW_LINKS` | empty | Allowed domains, `@handles` or paths, e.g. `pixiv.net,x.com,t.me/mychannel`. A domain also allows its subdomains (`pixiv.net` allows `www.pixiv.net`, not `evilpixiv.net`) |
+| `SKIP_WORDS` | empty | Skip posts containing any of these words (case-insensitive) |
+
+## Usage
+
+```bash
+python channel_forwarder.py --list-chats                              # joined channels and their ids
+python channel_forwarder.py --backfill 30 --backfill-only --dry-run   # preview the filter on the last 30 posts
+python channel_forwarder.py                                           # listen and forward new posts
+python channel_forwarder.py --backfill 50                             # backfill 50, then keep listening
+python channel_forwarder.py --backfill all --backfill-only            # whole history, then exit
+python channel_forwarder.py --from-date 2026-11-01 --to-date 2026-12-01 --backfill-only
+```
+
+Other flags: `--from-id`, `--to-id` (message id range), `--reset-progress` (ignore the saved checkpoint).
+
+Always do a `--dry-run` first on a new channel to tune the filters.
+
+## Tests
+
+```bash
+python3 -m unittest discover -s tests
+```
+
+## Notes
+
+- Forwarding from a channel that has "restrict saving content" turned on is not possible; those channels are detected and skipped with a log message.
+- Automating a user account can break Telegram's terms if abused. Keep the delays conservative and don't forward at scale.
