@@ -69,6 +69,10 @@ Other flags: `--from-id`, `--to-id` (message id range), `--reset-progress` (igno
 
 Always do a `--dry-run` first on a new channel to tune the filters.
 
+## Running together with the queue poster
+
+[tg-queue-poster](https://github.com/infinity6901/tg-queue-poster) includes `run_both.py`, a launcher that runs this forwarder and the poster from one startup command, restores data from a GitHub gist after a disk wipe, and updates both with `/update`. See its README.
+
 ## Tests
 
 ```bash
