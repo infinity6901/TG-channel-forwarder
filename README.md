@@ -73,6 +73,10 @@ Always do a `--dry-run` first on a new channel to tune the filters.
 
 Most settings and backfills can be driven at runtime from the queue poster's admin DM (`/fwd`, `/backfill`, `/fwd set …`), without touching the host. The forwarder watches a `control/` folder (override with `CONTROL_DIR`) for commands, answers through it, and keeps a `status.json` there. Changes are saved in `forwarder_settings.json` next to the state file, and take priority over `.env` until you `/fwd set <key> reset`. A backfill limited by dates (`--from-date` / `--to-date`, or `/backfill from=… to=…`) is a one-off window: it never moves the saved checkpoint. See the [tg-queue-poster README](https://github.com/infinity6901/tg-queue-poster#controlling-the-forwarder-from-the-dm) for the full command list.
 
+### Changing sources and target from the DM
+
+`/fwd source add @chan`, `/fwd source remove @chan`, `/fwd source set @a @b` and `/fwd target @bot` (or `/fwd target here` for the poster bot) change `SOURCE_CHANNELS` and `TARGET_BOT` without touching the host. Every name is looked up first; one that can't be found is refused and nothing changes. A valid change is saved and the forwarder restarts itself. With no sources or target configured (or a bad one in `.env`) the forwarder no longer exits: it stays connected and idle, `/fwd` lists the problem, and it starts forwarding as soon as you fix it.
+
 ### Approving a join-request backlog
 
 If your channel uses "Approve new members", Telegram bots cannot see requests that are already pending; this forwarder can, because it runs as your user account. Set `JOINS_CHANNEL` (or `/fwd set joins_channel @yourchannel`); the account must be an admin of that channel with the invite-users right. Then:

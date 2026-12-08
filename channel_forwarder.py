@@ -547,6 +547,8 @@ class Runtime:
         self.live_forwarded = 0
         self.live_skipped = 0
         self.last_forward = 0.0
+        self.problems: List[str] = []                       # why the forwarder is idle / partly configured
+        self.ready = False
         self.joins: Dict[str, Any] = {}                      # live state of the join-request approver
         self.joins_stop = False
         self.sync()
@@ -594,6 +596,8 @@ class Runtime:
             "job": self.job,
             "job_stats": self.job_stats,
             "joins": self.joins,
+            "ready": self.ready,
+            "problems": self.problems,
             "queued_jobs": queued_jobs,
             "live_forwarded": self.live_forwarded,
             "live_skipped": self.live_skipped,
@@ -934,32 +938,41 @@ async def run_forwarder(args: argparse.Namespace) -> None:
     cdir = control_dir(base_dir)
     cdir.mkdir(parents=True, exist_ok=True)
 
+    # Sources and target can be set from the admin DM (/fwd source ..., /fwd target ...), so a missing or
+    # wrong value must not crash the program: it stays connected, idle, and says what is wrong in /fwd.
     raw_sources = rt.v("sources")
     raw_target = rt.v("target")
-    if not raw_sources or not raw_target:
-        await client.disconnect()
-        sys.exit("Set SOURCE_CHANNELS and TARGET_BOT in .env (run --list-chats to find channel IDs).")
-
-    sources = [parse_chat_ref(s) for s in raw_sources]
-    target_ref = parse_chat_ref(raw_target)
-    target_entity = await client.get_entity(target_ref)
-    target_name = getattr(target_entity, "username", None) or getattr(target_entity, "title", None) or str(target_ref)
+    problems: List[str] = []
+    target_entity: Any = None
+    target_name = ""
+    if not raw_target:
+        problems.append("no target set (/fwd target @bot)")
+    else:
+        try:
+            target_entity = await client.get_entity(parse_chat_ref(raw_target))
+            target_name = getattr(target_entity, "username", None) or getattr(target_entity, "title", None) or str(raw_target)
+        except Exception as exc:
+            problems.append(f"target '{raw_target}' not found: {str(exc)[:120]}")
 
     resolved_sources: List[Tuple[Any, int, str, str]] = []
     source_meta: Dict[int, str] = {}
-    for src in sources:
+    if not raw_sources:
+        problems.append("no sources set (/fwd source add @channel)")
+    for src_raw in raw_sources:
         try:
-            ent = await client.get_entity(src)
-            title = str(getattr(ent, "title", None) or getattr(ent, "username", None) or src)
+            ent = await client.get_entity(parse_chat_ref(src_raw))
+            title = str(getattr(ent, "title", None) or getattr(ent, "username", None) or src_raw)
             uname = str(getattr(ent, "username", None) or "")
             resolved_sources.append((ent, ent.id, title, uname))
             source_meta[_bare_channel_id(ent.id)] = uname
             log.info("Watching source: %s (id=%s%s)", title, ent.id, f", @{uname}" if uname else "")
         except Exception as exc:
-            log.error("Could not resolve source '%s': %s", src, exc)
-    if not resolved_sources:
-        await client.disconnect()
-        sys.exit("No valid SOURCE_CHANNELS could be resolved.")
+            log.error("Could not resolve source '%s': %s", src_raw, exc)
+            problems.append(f"source '{src_raw}' not found: {str(exc)[:120]}")
+    rt.problems = problems
+    rt.ready = target_entity is not None and bool(resolved_sources)
+    if not rt.ready:
+        log.warning("Forwarder is idle until it is configured: %s", "; ".join(problems))
 
     try:
         from_dt = parse_date_bound(args.from_date, end_of_day=False)
@@ -972,6 +985,9 @@ async def run_forwarder(args: argparse.Namespace) -> None:
         sys.exit("--from-date must be earlier than or equal to --to-date.")
 
     bf_spec = args.backfill or ("all" if (from_dt or to_dt) else "")
+    if bf_spec and not rt.ready:
+        log.warning("Skipping --backfill: the forwarder is not configured yet.")
+        bf_spec = ""
     if bf_spec:
         if bf_spec.lower() != "all" and not bf_spec.isdigit():
             await client.disconnect()
@@ -1024,7 +1040,6 @@ async def run_forwarder(args: argparse.Namespace) -> None:
     def _uname_for(chat_id: int) -> str:
         return source_meta.get(_bare_channel_id(chat_id), "")
 
-    @client.on(events.Album(chats=source_ents))
     async def on_album(event: events.Album.Event) -> None:
         msgs = list(event.messages)
         keep, reason = evaluate_post(msgs, fcfg, self_username=_uname_for(event.chat_id), self_id=event.chat_id)
@@ -1034,7 +1049,6 @@ async def run_forwarder(args: argparse.Namespace) -> None:
             return
         await fwd_queue.put((_bare_channel_id(event.chat_id), [m.id for m in msgs]))
 
-    @client.on(events.NewMessage(chats=source_ents))
     async def on_single(event: events.NewMessage.Event) -> None:
         msg = event.message
         if msg.grouped_id is not None:
@@ -1046,6 +1060,10 @@ async def run_forwarder(args: argparse.Namespace) -> None:
             return
         await fwd_queue.put((_bare_channel_id(event.chat_id), [msg.id]))
 
+    if source_ents:                                      # with no sources, listen to nothing (chats=[] would mean everything)
+        client.add_event_handler(on_album, events.Album(chats=source_ents))
+        client.add_event_handler(on_single, events.NewMessage(chats=source_ents))
+
     async def job_runner() -> None:
         """Runs backfill jobs the admin queued, one at a time, alongside live forwarding."""
         while True:
@@ -1053,6 +1071,9 @@ async def run_forwarder(args: argparse.Namespace) -> None:
             chat = int(job.get("chat_id") or 0)
             rt.cancel = False
             try:
+                if not rt.ready:
+                    post_reply(cdir, chat, "⚠️ The forwarder isn't configured yet: " + html.escape("; ".join(rt.problems) or "sources/target missing"))
+                    continue
                 chosen = match_sources(resolved_sources, str(job.get("source") or ""))
                 if not chosen:
                     post_reply(cdir, chat, f"⚠️ No source matches <code>{html.escape(str(job.get('source')))}</code>.")
@@ -1156,17 +1177,38 @@ async def run_forwarder(args: argparse.Namespace) -> None:
             if key not in SETTING_KEYS:
                 reply("⚠️ Unknown setting. Known: <code>" + ", ".join(SETTING_KEYS) + "</code>")
                 return
+            found: List[str] = []
+            if key in ("sources", "target") and val.lower() not in ("reset", "default"):
+                try:
+                    wanted = parse_setting(key, val, rt.values.get(key))
+                    cur = [c.lower() for c in (rt.values.get(key) or [])] if key == "sources" else []
+                    refs = [wanted] if key == "target" else [r for r in wanted if r.lower() not in cur]
+                    for ref in refs:
+                        try:
+                            ent = await client.get_entity(parse_chat_ref(ref))
+                        except Exception as exc:
+                            reply(f"⚠️ Can't find <code>{html.escape(ref)}</code> ({html.escape(str(exc)[:150])}). "
+                                  "The account running the forwarder must have joined it (or use its numeric id). Nothing was changed.")
+                            return
+                        found.append(str(getattr(ent, "title", None) or getattr(ent, "username", None) or ref))
+                except ValueError as exc:
+                    reply(f"⚠️ <code>{key}</code>: {html.escape(str(exc))}")
+                    return
             try:
                 new = rt.clear(key) if val.lower() in ("reset", "default") else rt.set(key, val)
             except ValueError as exc:
                 reply(f"⚠️ <code>{key}</code>: {html.escape(str(exc))}")
                 return
-            reply(f"✅ <code>{key}</code> = <code>{html.escape(fmt_value(new))}</code>")
+            reply(f"✅ <code>{key}</code> = <code>{html.escape(fmt_value(new))}</code>"
+                  + (f" (found: {html.escape(', '.join(found))})" if found else ""))
             if key in RESTART_KEYS:
                 reply("♻️ Restarting the forwarder to apply this…")
                 await request_restart()
         elif cmd == "backfill":
             spec = str(a.get("spec") or "")
+            if not rt.ready:
+                reply("⚠️ The forwarder isn't configured yet: " + html.escape("; ".join(rt.problems) or "sources/target missing"))
+                return
             try:
                 if spec and spec.lower() != "all" and not (spec.isdigit() and int(spec) > 0):
                     raise ValueError("the amount must be a positive number or 'all'")
