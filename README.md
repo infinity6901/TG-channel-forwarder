@@ -73,6 +73,12 @@ Always do a `--dry-run` first on a new channel to tune the filters.
 
 Most settings and backfills can be driven at runtime from the queue poster's admin DM (`/fwd`, `/backfill`, `/fwd set …`), without touching the host. The forwarder watches a `control/` folder (override with `CONTROL_DIR`) for commands, answers through it, and keeps a `status.json` there. Changes are saved in `forwarder_settings.json` next to the state file, and take priority over `.env` until you `/fwd set <key> reset`. A backfill limited by dates (`--from-date` / `--to-date`, or `/backfill from=… to=…`) is a one-off window: it never moves the saved checkpoint. See the [tg-queue-poster README](https://github.com/infinity6901/tg-queue-poster#controlling-the-forwarder-from-the-dm) for the full command list.
 
+### What counts as "already done"
+
+For every source the forwarder keeps the message-id ranges it has handled (forwarded, or skipped by your filters), whichever way it got there: `--backfill all`, a last-N backfill, a date window, or live forwarding. Any later run skips those ranges, so adding a second channel and running a date-window backfill does not touch the first, finished channel again. The skipped count is shown when the run finishes. Add `reset` (`/backfill … reset`) to redo posts regardless, `source=@chan` to limit a run to one channel, and `/fwd reset [@chan]` to forget a channel's history completely. The resume checkpoint (where `all` continues from) still only moves on full, in-order runs, and a failed post is never marked done, so the next run retries it. Dry runs record nothing.
+
+An existing `forwarder_state.json` keeps working: each old checkpoint counts as "everything up to here is done".
+
 ### Changing sources and target from the DM
 
 `/fwd source add @chan`, `/fwd source remove @chan`, `/fwd source set @a @b` and `/fwd target @bot` (or `/fwd target here` for the poster bot) change `SOURCE_CHANNELS` and `TARGET_BOT` without touching the host. Every name is looked up first; one that can't be found is refused and nothing changes. A valid change is saved and the forwarder restarts itself. With no sources or target configured (or a bad one in `.env`) the forwarder no longer exits: it stays connected and idle, `/fwd` lists the problem, and it starts forwarding as soon as you fix it.

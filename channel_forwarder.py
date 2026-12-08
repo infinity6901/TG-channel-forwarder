@@ -313,18 +313,50 @@ def group_messages_chronologically(messages: List[Any]) -> List[List[Any]]:
 
 
 class ProgressStore:
-    """Tracks the highest forwarded message ID per source channel for clean resumable backfills."""
+    """Per source channel: a resume checkpoint (highest message id of a full, in-order run) and the id ranges
+    already processed by any backfill or live forward, so a later run never repeats finished work.
+
+    State file: {"<source id>": <checkpoint>, ..., "ranges": {"<source id>": [[lo, hi], ...]}}.
+    A file from an older version has no "ranges"; each checkpoint then counts as one done range 1..checkpoint."""
 
     def __init__(self, path: Path) -> None:
         self.path = path
         self.last_ids: Dict[str, int] = {}
+        self.ranges: Dict[str, List[List[int]]] = {}
+        self._dirty = 0
         if path.is_file():
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
                 if isinstance(data, dict):
-                    self.last_ids = {str(k): int(v) for k, v in data.items()}
+                    self.last_ids = {str(k): int(v) for k, v in data.items() if k != "ranges"}
+                    raw = data.get("ranges")
+                    if isinstance(raw, dict):
+                        for k, rs in raw.items():
+                            good = [[int(r[0]), int(r[1])] for r in rs if len(r) == 2 and int(r[0]) <= int(r[1])]
+                            if good:
+                                self.ranges[str(k)] = self._merge(good)
+                    else:
+                        self.ranges = {k: [[1, v]] for k, v in self.last_ids.items() if v > 0}
             except Exception as exc:
                 log.warning("Could not read state file %s (%s); starting fresh.", path.name, exc)
+
+    @staticmethod
+    def _merge(rs: List[List[int]]) -> List[List[int]]:
+        out: List[List[int]] = []
+        for lo, hi in sorted(rs):
+            if out and lo <= out[-1][1] + 1:
+                out[-1][1] = max(out[-1][1], hi)
+            else:
+                out.append([lo, hi])
+        return out
+
+    def _save(self) -> None:
+        data: Dict[str, Any] = dict(self.last_ids)
+        data["ranges"] = self.ranges
+        tmp = self.path.with_suffix(self.path.suffix + ".tmp")
+        tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, self.path)
+        self._dirty = 0
 
     def get(self, source_id: int) -> int:
         return self.last_ids.get(str(source_id), 0)
@@ -334,21 +366,40 @@ class ProgressStore:
         if msg_id <= self.last_ids.get(key, 0):
             return
         self.last_ids[key] = msg_id
-        tmp = self.path.with_suffix(self.path.suffix + ".tmp")
-        tmp.write_text(json.dumps(self.last_ids, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp, self.path)
+        self._save()
 
+    def cover(self, source_id: int, lo: int, hi: int, save: bool = True) -> None:
+        """Mark message ids lo..hi of a source as processed."""
+        if hi < lo or hi <= 0:
+            return
+        key = str(source_id)
+        self.ranges[key] = self._merge(self.ranges.get(key, []) + [[max(1, lo), hi]])
+        self._dirty += 1
+        if save:
+            self._save()
+
+    def covered(self, source_id: int, msg_id: int) -> bool:
+        for lo, hi in self.ranges.get(str(source_id), ()):
+            if lo <= msg_id <= hi:
+                return True
+            if lo > msg_id:
+                break
+        return False
+
+    def flush(self) -> None:
+        if self._dirty:
+            self._save()
 
     def reset(self, source_ids: Optional[List[int]] = None) -> int:
-        """Forget the checkpoint of the given sources (all when None). Returns how many were cleared."""
-        keys = [str(i) for i in source_ids] if source_ids is not None else list(self.last_ids)
+        """Forget the checkpoint and done ranges of the given sources (all when None). Returns how many sources were cleared."""
+        keys = [str(i) for i in source_ids] if source_ids is not None else sorted(set(self.last_ids) | set(self.ranges))
         n = 0
         for k in keys:
-            if self.last_ids.pop(k, None) is not None:
+            a = self.last_ids.pop(k, None)
+            b = self.ranges.pop(k, None)
+            if a is not None or b is not None:
                 n += 1
-        tmp = self.path.with_suffix(self.path.suffix + ".tmp")
-        tmp.write_text(json.dumps(self.last_ids, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp, self.path)
+        self._save()
         return n
 
 
@@ -738,6 +789,7 @@ async def forward_batch(
             )
             if track:
                 progress.advance(source_id, max(msg_ids))
+                progress.cover(source_id, min(msg_ids), max(msg_ids))
             log.info("Forwarded %d message(s) (id %s) from %s -> %s", len(msg_ids), msg_ids[-1], source_id, target_name)
             return "ok"
         except FloodWaitError as exc:
@@ -778,8 +830,9 @@ async def run_backfill(
     limit_n = 0 if is_all else max(1, int(backfill_spec))
     dated = from_dt is not None or to_dt is not None
     dry_run = dry_run or bool(rt.v("dry_run"))
-    totals = {"sent": 0, "skipped": 0, "failed": 0, "cancelled": 0}
+    totals = {"sent": 0, "skipped": 0, "failed": 0, "cancelled": 0, "covered": 0}
     rt.job_stats = totals
+    advance_checkpoint = is_all and not dated                  # only a full in-order run may move the resume checkpoint
 
     for ent, src_id, src_title, src_uname in sources:
         if rt.cancel:
@@ -801,6 +854,23 @@ async def run_backfill(
         sent_batches = 0
         skipped_batches = 0
         failed_batches = 0
+        run_lo = 0                                              # first id this run handled; done range = run_lo..last good batch
+
+        def mark_done(batch: List[Any]) -> None:
+            nonlocal run_lo
+            if dry_run or failed_batches:
+                return
+            if not run_lo:
+                run_lo = min(m.id for m in batch)
+            progress.cover(src_id, run_lo, max(m.id for m in batch), save=False)
+            if progress._dirty >= 25:
+                progress.flush()
+
+        def already_done(msg: Any) -> bool:
+            if reset_progress or not progress.covered(src_id, msg.id):
+                return False
+            totals["covered"] += 1
+            return True
 
         async def handle_batch(batch: List[Any]) -> str:
             nonlocal sent_batches, skipped_batches, failed_batches
@@ -812,8 +882,9 @@ async def run_backfill(
                 totals["skipped"] += 1
                 preview = " ".join(" ".join((getattr(m, "raw_text", None) or "") for m in batch).split())[:50]
                 log.info("[SKIP:%s] id=%s (%d msg)%s", reason, batch[-1].id, len(batch), f" '{preview}'" if preview else "")
-                if not dry_run and not failed_batches and not dated:
+                if not dry_run and not failed_batches and advance_checkpoint:
                     progress.advance(src_id, max(m.id for m in batch))
+                mark_done(batch)
                 return "ok"
             await wait_if_paused(rt)
             if rt.cancel:
@@ -822,7 +893,7 @@ async def run_backfill(
                 status = await forward_batch(
                     client, target_entity, target_name, ent, src_id,
                     [m.id for m in batch], rt.v("drop_author"), progress, dry_run=dry_run,
-                    track=not failed_batches and not dated,
+                    track=not failed_batches and advance_checkpoint,
                 )
                 if status == "ok" and not dry_run:
                     rt.last_forward = time.time()
@@ -830,6 +901,7 @@ async def run_backfill(
             if status == "ok":
                 sent_batches += 1
                 totals["sent"] += 1
+                mark_done(batch)
             elif status == "failed":
                 failed_batches += 1
                 totals["failed"] += 1
@@ -860,6 +932,11 @@ async def run_backfill(
                     if to_dt is not None and msg_dt > to_dt:
                         await flush_buf()
                         break
+                if already_done(msg):
+                    if await flush_buf() in STOP_STATES:
+                        break
+                    cur_gid = None
+                    continue
                 gid = getattr(msg, "grouped_id", None)
                 if gid is not None:
                     if cur_gid == gid:
@@ -892,12 +969,15 @@ async def run_backfill(
                         continue
                     if from_dt is not None and msg_dt < from_dt:
                         break
+                if already_done(msg):
+                    continue
                 recent.append(msg)
             recent.reverse()
             for batch in group_messages_chronologically(recent):
                 if await handle_batch(batch) in STOP_STATES:
                     break
 
+        progress.flush()
         log.info(
             "Backfill [%s] done: %s %d post/album(s), skipped %d, failed %d.",
             src_title, "would forward" if dry_run else "forwarded", sent_batches, skipped_batches, failed_batches,
@@ -1091,7 +1171,9 @@ async def run_forwarder(args: argparse.Namespace) -> None:
                 )
                 verb = "would forward" if (dry or rt.v("dry_run")) else "forwarded"
                 head = "⏹ Backfill cancelled" if totals["cancelled"] else "✅ Backfill finished"
-                post_reply(cdir, chat, f"{head}: {verb} <b>{totals['sent']}</b>, skipped {totals['skipped']}, failed {totals['failed']}.")
+                done_note = (f" {totals['covered']} message(s) were skipped because an earlier run already handled them "
+                             "(add <code>reset</code> to redo them).") if totals.get("covered") else ""
+                post_reply(cdir, chat, f"{head}: {verb} <b>{totals['sent']}</b>, skipped {totals['skipped']}, failed {totals['failed']}.{done_note}")
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
