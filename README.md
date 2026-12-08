@@ -73,6 +73,16 @@ Always do a `--dry-run` first on a new channel to tune the filters.
 
 Most settings and backfills can be driven at runtime from the queue poster's admin DM (`/fwd`, `/backfill`, `/fwd set …`), without touching the host. The forwarder watches a `control/` folder (override with `CONTROL_DIR`) for commands, answers through it, and keeps a `status.json` there. Changes are saved in `forwarder_settings.json` next to the state file, and take priority over `.env` until you `/fwd set <key> reset`. A backfill limited by dates (`--from-date` / `--to-date`, or `/backfill from=… to=…`) is a one-off window: it never moves the saved checkpoint. See the [tg-queue-poster README](https://github.com/infinity6901/tg-queue-poster#controlling-the-forwarder-from-the-dm) for the full command list.
 
+### Approving a join-request backlog
+
+If your channel uses "Approve new members", Telegram bots cannot see requests that are already pending; this forwarder can, because it runs as your user account. Set `JOINS_CHANNEL` (or `/fwd set joins_channel @yourchannel`); the account must be an admin of that channel with the invite-users right. Then:
+
+- `/fwd joins` shows how many requests are pending.
+- `/fwd joins approve 50` approves 50, `/fwd joins approve all` approves everything, `/fwd joins stop` stops after the current request.
+- `JOINS_DELAY` (default 1.5 s, `/fwd set joins_delay 3`) is the pause between approvals. Large bursts of joins can look like a raid and thousands of accounts you have not looked at may include spam, so approve in chunks (say 50 to 100 a day) if you can. Telegram's FloodWait is honoured automatically.
+
+Progress appears in `/fwd`. Approving runs alongside live forwarding and does not touch the forwarding checkpoint.
+
 ## Running together with the queue poster
 
 [tg-queue-poster](https://github.com/infinity6901/tg-queue-poster) includes `run_both.py`, a launcher that runs this forwarder and the poster from one startup command, restores data from a GitHub gist after a disk wipe, and updates both with `/update`. See its README.

@@ -389,9 +389,9 @@ STOP_STATES = ("restricted", "cancelled")
 
 BOOL_KEYS = ("media_only", "photos_only", "skip_forwards", "skip_links", "skip_buttons", "drop_author", "dry_run")
 INT_KEYS = {"max_caption_len": 0}
-FLOAT_KEYS = {"forward_delay": 0.5, "backfill_delay": 1.0}
+FLOAT_KEYS = {"forward_delay": 0.5, "backfill_delay": 1.0, "joins_delay": 0.5}
 LIST_KEYS = ("skip_words", "allow_links", "sources")
-STR_KEYS = ("target",)
+STR_KEYS = ("target", "joins_channel")
 RESTART_KEYS = ("sources", "target")                         # these only take effect after a restart
 SETTING_KEYS = BOOL_KEYS + tuple(INT_KEYS) + tuple(FLOAT_KEYS) + LIST_KEYS + STR_KEYS
 _FILTER_KEYS = ("media_only", "photos_only", "skip_forwards", "skip_links", "skip_buttons",
@@ -443,6 +443,8 @@ def env_defaults() -> Dict[str, Any]:
         "allow_links": [a.lower() for a in parse_list(os.environ.get("ALLOW_LINKS", ""))],
         "sources": parse_list(os.environ.get("SOURCE_CHANNELS", "")),
         "target": os.environ.get("TARGET_BOT", "").strip(),
+        "joins_channel": os.environ.get("JOINS_CHANNEL", "").strip(),
+        "joins_delay": env_float("JOINS_DELAY", 1.5, lo=0.5),
     }
 
 
@@ -545,6 +547,8 @@ class Runtime:
         self.live_forwarded = 0
         self.live_skipped = 0
         self.last_forward = 0.0
+        self.joins: Dict[str, Any] = {}                      # live state of the join-request approver
+        self.joins_stop = False
         self.sync()
 
     def v(self, key: str) -> Any:
@@ -589,12 +593,77 @@ class Runtime:
             "sources": source_titles,
             "job": self.job,
             "job_stats": self.job_stats,
+            "joins": self.joins,
             "queued_jobs": queued_jobs,
             "live_forwarded": self.live_forwarded,
             "live_skipped": self.live_skipped,
             "last_forward": self.last_forward,
             "checkpoints": dict(progress.last_ids),
         }
+
+
+JOINS_PAGE = 100
+
+
+async def joins_count(client: Any, peer: Any) -> int:
+    """How many join requests are waiting (needs an account that is an admin with the invite-users right)."""
+    from telethon.tl.functions.messages import GetChatInviteImportersRequest
+    from telethon.tl.types import InputUserEmpty
+    res = await client(GetChatInviteImportersRequest(peer=peer, offset_date=None, offset_user=InputUserEmpty(),
+                                                     limit=1, requested=True))
+    return int(getattr(res, "count", 0) or 0)
+
+
+async def run_joins(client: Any, peer: Any, limit: int, delay: float, rt: "Runtime",
+                    notify: Any = None, notify_every: int = 100) -> Dict[str, int]:
+    """Approve pending join requests one by one (oldest-first as Telegram lists them), up to `limit` (0 = all).
+
+    Requests are approved slowly on purpose: a burst of thousands of joins looks like a bot raid. Honours
+    FloodWait, stops on rt.joins_stop, and never retries a user it already failed on."""
+    from telethon.tl.functions.messages import GetChatInviteImportersRequest, HideChatJoinRequestRequest
+    from telethon.tl.types import InputUserEmpty, InputUser
+    total = await joins_count(client, peer)
+    want = total if not limit else min(limit, total)
+    st = {"approved": 0, "failed": 0, "total": total, "target": want}
+    rt.joins = {"running": True, **st}
+    failed_ids: set = set()
+    stopped = False
+    try:
+        while st["approved"] < want and not rt.joins_stop:
+            res = await client(GetChatInviteImportersRequest(peer=peer, offset_date=None, offset_user=InputUserEmpty(),
+                                                             limit=JOINS_PAGE, requested=True))
+            users = {u.id: u for u in getattr(res, "users", [])}
+            batch = [i for i in res.importers if i.user_id not in failed_ids]
+            if not batch:
+                break
+            for imp in batch:
+                if st["approved"] >= want or rt.joins_stop:
+                    break
+                u = users.get(imp.user_id)
+                inp = InputUser(user_id=imp.user_id, access_hash=getattr(u, "access_hash", 0) or 0)
+                while True:
+                    try:
+                        await client(HideChatJoinRequestRequest(peer=peer, user_id=inp, approved=True))
+                        st["approved"] += 1
+                        break
+                    except FloodWaitError as exc:
+                        wait_s = int(exc.seconds) + 2
+                        log.warning("FloodWait while approving joins: sleeping %ds", wait_s)
+                        await asyncio.sleep(wait_s)
+                    except Exception as exc:
+                        log.warning("Could not approve user %s: %s", imp.user_id, exc)
+                        failed_ids.add(imp.user_id)
+                        st["failed"] += 1
+                        break
+                rt.joins = {"running": True, **st}
+                if notify and st["approved"] and st["approved"] % notify_every == 0:
+                    notify(st["approved"], want)
+                await asyncio.sleep(delay)
+        stopped = rt.joins_stop
+    finally:
+        rt.joins = {"running": False, "stopped": stopped, **st}
+    st["stopped"] = int(stopped)
+    return st
 
 
 def match_sources(resolved: List[Tuple[Any, int, str, str]], wanted: str) -> List[Tuple[Any, int, str, str]]:
@@ -1017,6 +1086,62 @@ async def run_forwarder(args: argparse.Namespace) -> None:
         RESTART_REQUESTED = True
         await client.disconnect()
 
+    joins_task: List[Any] = []
+
+    async def handle_joins(a: dict, reply: Any) -> None:
+        action = str(a.get("action") or "count").lower()
+        if action == "stop":
+            if joins_task and not joins_task[0].done():
+                rt.joins_stop = True
+                reply("⏹ Stopping the join approver after the current request.")
+            else:
+                reply("No join approval is running.")
+            return
+        ref = rt.v("joins_channel")
+        if not ref:
+            reply("⚠️ Set the channel first: <code>/fwd set joins_channel @yourchannel</code> (the account running the forwarder must be an admin there).")
+            return
+        if joins_task and not joins_task[0].done():
+            reply("⚠️ Join approval is already running (see /fwd). Use <code>/fwd joins stop</code> first.")
+            return
+        try:
+            peer = await client.get_input_entity(parse_chat_ref(ref))
+            if action == "count":
+                n = await joins_count(client, peer)
+                reply(f"📥 <b>{n}</b> pending join request(s) in <code>{html.escape(ref)}</code>.")
+                return
+            if action != "approve":
+                reply("⚠️ Use count, approve &lt;N|all&gt; or stop.")
+                return
+            spec = str(a.get("amount") or "")
+            if spec.lower() == "all":
+                limit = 0
+            elif spec.isdigit() and int(spec) > 0:
+                limit = int(spec)
+            else:
+                reply("⚠️ Give an amount: <code>/fwd joins approve 50</code> or <code>approve all</code>.")
+                return
+        except Exception as exc:
+            reply(f"⚠️ Could not read the join requests: {html.escape(str(exc)[:300])}")
+            return
+
+        async def go() -> None:
+            rt.joins_stop = False
+            delay = float(rt.v("joins_delay"))
+            try:
+                reply(f"▶️ Approving join requests in <code>{html.escape(ref)}</code>, one every {delay:g}s…")
+                st = await run_joins(client, peer, limit, delay, rt,
+                                     notify=lambda d, w: reply(f"…approved {d} of {w}"))
+                head = "⏹ Stopped" if st.get("stopped") else "✅ Done"
+                reply(f"{head}: approved <b>{st['approved']}</b> of {st['target']}, failed {st['failed']}.")
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.error("Join approval failed: %s", exc)
+                reply(f"⚠️ Join approval failed: {html.escape(str(exc)[:300])}")
+
+        joins_task[:] = [asyncio.create_task(go())]
+
     async def handle_command(data: dict) -> None:
         cmd = str(data.get("cmd") or "")
         chat = int(data.get("chat_id") or 0)
@@ -1081,6 +1206,8 @@ async def run_forwarder(args: argparse.Namespace) -> None:
                 return
             n = progress.reset([_bare_channel_id(sid) for _e, sid, _t, _u in chosen])
             reply(f"🔄 Cleared the saved checkpoint for {n} of {len(chosen)} source(s).")
+        elif cmd == "joins":
+            await handle_joins(a, reply)
         elif cmd == "restart":
             reply("♻️ Restarting the forwarder…")
             await request_restart()
